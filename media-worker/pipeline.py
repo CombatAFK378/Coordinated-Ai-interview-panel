@@ -38,12 +38,38 @@ CODING_MAX_SECS = 600.0
 # candidate answers if Liam is on the panel (so it happens even if the candidate
 # never steers toward coding).
 CODING_TRIGGER_TURNS = 5
+# Google Meet: Liam asks for the screen there, and waits this long for it.
+SCREEN_ASK = ("Alright, let's do a short live coding exercise. Please share your entire screen here "
+              "in the meeting, with a code editor open, and close anything private first. I'll give "
+              "you the problem as soon as I can see it.")
+SCREEN_REMIND = ("Take your time. It's the share screen button at the bottom of the meeting. If you "
+                 "can't share, just tell me, and we'll do it by talking instead.")
+CODING_CLOSE = {
+    "cheating": ("I can see an AI assistant open on your screen. That's not allowed in this round, "
+                 "so I'll stop here and hand you back to the panel."),
+    "error": "I've lost the connection to your screen, so I'll hand you back to the panel.",
+    "done": "Thanks, that's it for the coding round. I'll hand you back to the panel.",
+}
+SCREEN_WAIT_SECS = 75.0
+SCREEN_REMIND_SECS = 25.0
+_CANT_SHARE = re.compile(
+    r"\b(can'?t(?! (find|see))|cannot(?! (find|see))|can not|unable|not able|won'?t|don'?t want|not possible|no option|"
+    r"not allowed|isn'?t working|not working)\b|\b(on|from) (my|a|the) (phone|mobile|tablet)\b", re.I)
+# Without a screen he asks out loud instead.
+VOICE_ONLY_CODING = (
+    "This interview is by voice only: nobody can share a screen and you cannot see any "
+    "code. Ask ONE short coding or algorithms question the candidate can answer by "
+    "talking it through. Never ask them to share a screen or open an editor.")
 
 
 class InterviewPipeline:
     def __init__(self, session: LiveKitSession, settings: Settings, interview_id: str,
-                 dossier: Dossier | None = None):
+                 dossier: Dossier | None = None, voice_only: bool = False, screen_round=None):
         self.session = session
+        self.voice_only = voice_only   # no screen sharing, so no live coding round
+        # Google Meet: runs the coding round from the server (coding_live.ScreenRound).
+        self.screen_round = screen_round
+        self._awaiting_screen = False
         self.settings = settings
         self.interview_id = interview_id
         self.allow_bargein = settings.allow_bargein
@@ -134,6 +160,8 @@ class InterviewPipeline:
         self._concluded = True
         self._generation += 1
         self._stop.set()
+        if self.screen_round:
+            self.screen_round.stop()
         self._jobs.put(None)
         if self._thread.is_alive():
             self._thread.join(timeout=2)
@@ -146,6 +174,11 @@ class InterviewPipeline:
     def freeze(self):
         self._concluded = True
         self._generation += 1
+        if self.screen_round:
+            picture = self.screen_round.picture() if self._coding_mode else None
+            if picture:
+                self.set_frame(picture)      # assess_coding reads the final screen
+            self.screen_round.stop()
         self.session.interrupt()
         # Finish domain work before taking the scoring snapshot. Never mutate
         # the evidence ledger concurrently with the locked report.
@@ -274,6 +307,8 @@ class InterviewPipeline:
         # Gemini Live drives it (browser), the server stays idle and just waits for
         # the result; otherwise the snapshot-vision engine runs the turn here.
         if self._coding_mode:
+            if self._awaiting_screen and _CANT_SHARE.search(snapshot[-1].text if snapshot else ""):
+                self.screen_round.give_up()
             if not self._coding_gemini:
                 self._coding_turn(snapshot)
             return
@@ -299,7 +334,7 @@ class InterviewPipeline:
         # bid for — trigger it deterministically part-way through so it happens even
         # if the candidate never steers toward code.
         self._reply_n += 1
-        if ("coding" in self.panel and self._coding_task is None
+        if ("coding" in self.panel and self._coding_task is None and not self.voice_only
                 and not self._coding_done and self._reply_n >= CODING_TRIGGER_TURNS):
             self._enter_coding_round()
             return
@@ -340,7 +375,7 @@ class InterviewPipeline:
 
         # First time Liam takes the floor, kick off the locked coding round (§8)
         # instead of a normal question.
-        if decision.winner == "coding" and self._coding_task is None:
+        if decision.winner == "coding" and self._coding_task is None and not self.voice_only:
             self._enter_coding_round()
             return
 
@@ -386,6 +421,8 @@ class InterviewPipeline:
             self.floor.record(decision.winner)
 
     def _generate_question(self, agent_id: str, extra: str = "") -> str:
+        if self.voice_only and agent_id == "coding":
+            extra = f"{extra} {VOICE_ONLY_CODING}".strip()
         transcript = self._snapshot_transcript()[-QUESTION_CONTEXT_TURNS:]
         messages = prompts.build_agent_prompt(agent_id, "LIVE", transcript, extra,
                                               self.q_contexts.get(agent_id, ""))
@@ -427,6 +464,9 @@ class InterviewPipeline:
         the round in the browser when configured; otherwise the snapshot engine runs
         it here."""
         self._coding_mode = True
+        if self.screen_round:
+            self._enter_screen_round()
+            return
         task = self._make_coding_task()
         if not self._current():
             return
@@ -455,6 +495,83 @@ class InterviewPipeline:
         self._coding_thread = threading.Thread(target=self._coding_loop, daemon=True,
                                                name="coding-watch")
         self._coding_thread.start()
+
+    def _enter_screen_round(self):
+        """Google Meet: the candidate shares their screen in the call and the server runs
+        the round (coding_live.py). If the screen can't get here, Liam asks out loud."""
+        self._coding_gemini = True      # the panel stays idle until the round reports back
+        if not self.screen_round.open():
+            self._ask_coding_aloud()
+            return
+        self._coding_task = self._make_coding_task()
+        if not self._current():
+            return
+        self._awaiting_screen = True
+        self._emit({"type": "coding_meet", "status": "waiting"})
+        self._speak_and_wait("coding", SCREEN_ASK)
+        threading.Thread(target=self._run_screen_round, daemon=True, name="coding-live").start()
+
+    def _run_screen_round(self):
+        try:
+            shared = self.screen_round.wait_for_screen(SCREEN_REMIND_SECS)
+            if not shared and not self.screen_round.given_up and not self._concluded:
+                self._speak_and_wait("coding", SCREEN_REMIND)
+                shared = self.screen_round.wait_for_screen(SCREEN_WAIT_SECS - SCREEN_REMIND_SECS)
+            self._awaiting_screen = False
+            if self._concluded:
+                return
+            if not shared:
+                self._ask_coding_aloud("No problem, let's do it by talking instead.")
+                return
+            logger.info("coding round: Gemini Live (Google Meet) — floor locked")
+            self._emit({"type": "coding_meet", "status": "live"})
+            verdict, summary, live = self.screen_round.run(
+                self._coding_task, self._live_line, lambda: self._emit({"type": "idle"}))
+            if self._concluded:
+                return
+            self.screen_round.close()
+            if verdict == "error" and not live.spoke:
+                self._ask_coding_aloud("I'm having trouble seeing your screen, so let's do it by "
+                                       "talking instead.")
+                return
+            if not live.closed_aloud:       # never end the round without saying so
+                self._speak_and_wait("coding", CODING_CLOSE.get(verdict, CODING_CLOSE["done"]))
+            self.finish_coding_external(verdict, summary)
+        except Exception:
+            logger.exception("live coding round failed")
+            self._awaiting_screen = False
+            self.finish_coding_external("error", "the live round failed")
+
+    def _ask_coding_aloud(self, lead: str = ""):
+        """No screen to watch: Liam stays on the panel and asks a coding question to talk through."""
+        logger.info("coding round: no screen — asking out loud")
+        self.screen_round.close()
+        self._coding_mode = self._coding_gemini = False
+        self._coding_task = None
+        self.voice_only = True
+        self._emit({"type": "coding_meet", "status": "aloud"})
+
+        def ask():
+            text = self._generate_question("coding")
+            if text and self._current():
+                self._speak_and_wait("coding", f"{lead} {text}".strip())
+                self.floor.record("coding")
+        self._launch(ask)
+
+    def _live_line(self, text: str, turn: TranscriptTurn | None) -> TranscriptTurn | None:
+        """Liam is talking in his live round: record it like any other turn. Called again
+        with the same turn once the rest of the words are known."""
+        if self._concluded or not (text or turn):
+            return turn
+        if turn is None:
+            turn = self._add_turn("coding", text)
+            agent = prompts.AGENTS["coding"]
+            self._emit({"type": "speaking", "agent": "coding", "name": agent.name,
+                        "title": agent.title, "text": text})
+        elif text:
+            with self._tx_lock:
+                turn.text = text
+        return turn
 
     def _coding_watchdog(self):
         """Safety net for the Gemini round: if the browser session dies without
@@ -594,7 +711,7 @@ class InterviewPipeline:
                 text=f"Coding round: {detail[:200]}",
                 competency="coding", source_turn=self._seq, strength=0.7,
                 status="SOLID", noticed_by="coding")
-        self._emit({"type": "coding_done", "verdict": verdict})
+        self._emit({"type": "coding_done", "verdict": verdict, "summary": detail})
         logger.info("coding round ended: verdict=%s; Liam removed from panel", verdict)
         # Proactively resume the panel so there's no dead air waiting for the
         # candidate to speak (§8). Via _launch so it's serialized with normal replies.

@@ -189,7 +189,7 @@ phone; text chat only on WhatsApp:
  └────────────────────────────────────────────────────────────────────────────────┘
         │ every LLM call                      │ locked records
         ▼                                     ▼
-  Ollama Cloud → Groq → Gemini           data/*.json (one file per interview)
+  Ollama ⇄ Groq → Gemini                 data/*.json (one file per interview)
 ```
 
 **Models** — every call goes through one router (`shared/llm_router.py`) with a
@@ -197,9 +197,9 @@ cross-provider fallback chain:
 
 | Job | Primary | Fallbacks |
 |---|---|---|
-| Bids + claim extraction (×5 in parallel per turn), interview questions | `ollama:gpt-oss:120b` | Groq `gpt-oss-120b` (key pool) → Gemini 2.5 Flash |
+| Bids + claim extraction (×5 in parallel per turn), interview questions | `LLM_PRIMARY=ollama`: Ollama `gpt-oss:120b`<br>`LLM_PRIMARY=groq`: Groq `gpt-oss-120b` (key pool) | The other one → Gemini 2.5 Flash |
 | Ask the Panel answers (voice + WhatsApp), "which interview?" lookup | Groq `gpt-oss-120b` (key pool) — ~1 s faster | `ollama:gpt-oss:120b` → Gemini 2.5 Flash |
-| Dossier, blind scoring, debate, conclusion, counterfactuals | `ollama:minimax-m3` (thinking off) | Gemini 2.5 Flash → Groq `gpt-oss-120b` |
+| Dossier, blind scoring, debate, conclusion, counterfactuals | `LLM_PRIMARY=ollama`: Ollama `minimax-m3` (thinking off)<br>`LLM_PRIMARY=groq`: Groq `gpt-oss-120b` | The other one → Gemini 2.5 Flash |
 | Live coding round (screen + voice) | Gemini Live (`gemini-3.1-flash-live-preview`), in the browser | Screenshot reads via an OpenRouter vision model |
 | Speech-to-text | Deepgram `nova-3`, Indian English (`en-IN`) | Sarvam `saaras:v3` — switch with `STT_PROVIDER=sarvam`, or for Ask the Panel only with `ASK_STT_PROVIDER=sarvam` |
 | Voices | Deepgram Aura-2, one voice per persona | — |
@@ -225,8 +225,9 @@ session at a time; WhatsApp chats run alongside it.
 |---|---|---|
 | [LiveKit Cloud](https://cloud.livekit.io/) | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | **Required** — all real-time voice (BVC noise cancellation needs LiveKit Cloud) |
 | [Deepgram](https://deepgram.com/) | `DEEPGRAM_API_KEY` | **Required** — speech-to-text and the six voices |
-| [Ollama Cloud](https://ollama.com/) | `OLLAMA_API_KEY` | **Required** — interviewers and orchestrator (a paid plan avoids rate limits) |
-| [Groq](https://console.groq.com/) | `GROQ_API_KEY` or `GROQ_API_KEYS` (comma-separated pool) | Recommended — fastest Ask the Panel answers, and the interview's fallback |
+| [Ollama Cloud](https://ollama.com/) | `OLLAMA_API_KEY` | **This or Groq is required** — runs the panel when `LLM_PRIMARY=ollama` (a paid plan avoids rate limits) |
+| [Groq](https://console.groq.com/) | `GROQ_API_KEY` or `GROQ_API_KEYS` (comma-separated pool) | Runs the panel when `LLM_PRIMARY=groq`, its fallback otherwise; also the fastest Ask the Panel answers |
+| [Recall.ai](https://www.recall.ai/) | `RECALL_API_KEY`, `RECALL_REGION` | Optional — interviews inside Google Meet (first 5 hours free, then about $0.50/hour, or $0.60 with Liam's coding round) |
 | [Sarvam](https://www.sarvam.ai/) | `SARVAM_API_KEY` | Optional — speech-to-text tuned for Indian accents (`STT_PROVIDER=sarvam`, or `ASK_STT_PROVIDER=sarvam` for Ask the Panel only) |
 | [Google AI Studio](https://aistudio.google.com/) | `GEMINI_API_KEY` | Optional — the Gemini Live coding round, and a model fallback |
 | [OpenRouter](https://openrouter.ai/) | `OPENROUTER_API_KEY` | Optional — screenshot-based coding round when Gemini isn't set |
@@ -296,6 +297,35 @@ the log shows `registered worker` (and, with WhatsApp configured, ngrok's
    the round runs on screenshots instead, and the panel decides when it's done.
 6. **Finish and score** locks the record, scores, debates and concludes (about half
    a minute). The report appears below.
+
+#### In Google Meet instead
+
+The panel can join the candidate's Google Meet, so they never open this app.
+
+**One-time setup:** create a [Recall.ai](https://www.recall.ai/) account, put its API key
+and region in `.env`, and save your LiveKit URL, key and secret in the Recall dashboard
+under **Agents → LiveKit**.
+
+1. Upload the JD and résumé as usual, choose **Google Meet**, paste the link and press
+   **Send panel to Meet**. Send the candidate the same link.
+2. Once the candidate has joined the Meet, click **Admit** for *AI Interview Panel*. The
+   interview starts by itself. Its video tile shows the panel, with whoever is speaking
+   lit up.
+3. To start it yourself instead, untick **Start the interview as soon as the panel is let
+   in** before sending; then press **Start interview** when everyone is ready. Nothing said
+   before the start is heard or recorded.
+4. Follow the live transcript and evidence here, then press **Finish and score**. Julian
+   says goodbye and the panel leaves the call.
+
+The panel hears the whole meeting as one voice, so everyone but the candidate should stay
+muted. Recall keeps no recording.
+
+**Liam's coding round** works here too: he asks the candidate to share their entire screen
+with Meet's own share button, sets the problem, watches them code, and ends the round if an
+AI assistant shows up. The screen is sent only while his round runs. It needs
+`GEMINI_API_KEY`, the ngrok tunnel (`NGROK_DOMAIN`, `NGROK_AUTHTOKEN`; same one as WhatsApp)
+and a bigger bot, about $0.60 an hour. If the candidate can't share, or any of that is
+missing, he asks his coding question out loud instead. `MEET_SCREEN_ROUND=false` turns it off.
 
 ### 2. Read the report
 

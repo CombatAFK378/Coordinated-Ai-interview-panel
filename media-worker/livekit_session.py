@@ -53,7 +53,7 @@ class PanelVoiceAgent(Agent):
 
 class LiveKitSession:
     def __init__(self, settings, room: str, identity: str, *, recruiter=False,
-                 phone=False, on_event=None):
+                 phone=False, token=None, on_event=None):
         self.settings = settings
         self.room_name = room
         self.identity = identity
@@ -63,6 +63,9 @@ class LiveKitSession:
         self.phone = phone
         # Ask the Panel (recruiter, web or phone) may use its own speech-to-text.
         self.recruiter = recruiter
+        # In Google Meet, Recall only takes the voice of the exact agent LiveKit
+        # dispatched, so the panel joins with that job's own token.
+        self._token = token
         # Barge-in policy differs by surface:
         #  - Interview: follows settings.allow_bargein. On speakers, echo/noise
         #    falsely triggers barge-in and chops interviewers off mid-word (Liam's
@@ -220,7 +223,7 @@ class LiveKitSession:
             if self._joined and self._is_user(participant) and self._on_left:
                 self._on_left(participant.identity)
 
-        token = build_room_token(self.settings, self.room_name, "panel", agent=True)
+        token = self._token or build_room_token(self.settings, self.room_name, "panel", agent=True)
         await self._room.connect(self.settings.livekit_url, token)
         filters = {"bvc": noise_cancellation.BVC, "nc": noise_cancellation.NC}
         if self.phone:   # BVC's telephony model is tuned for narrowband call audio
@@ -295,6 +298,36 @@ class LiveKitSession:
 
     def speak(self, agent_id, text):
         return self._call(self._speak(agent_id, text), timeout=180)
+
+    # --- raw sound, for Liam's live coding round (coding_live.py) ----------
+
+    @property
+    def loop(self):
+        return self._loop
+
+    async def hear(self):
+        """What the user is saying, as 100 ms chunks of 16 kHz PCM."""
+        track = next(pub.track for p in self._room.remote_participants.values() if self._is_user(p)
+                     for pub in p.track_publications.values()
+                     if pub.track and pub.track.kind == rtc.TrackKind.KIND_AUDIO)
+        stream = rtc.AudioStream.from_track(track=track, sample_rate=16000, num_channels=1,
+                                            frame_size_ms=100)
+        try:
+            async for event in stream:
+                yield bytes(event.frame.data)
+        finally:
+            await stream.aclose()
+
+    async def play(self, frames):
+        """Plays ready-made speech where the panel's own voices normally go."""
+        self._speaking.set()
+        try:
+            self._handle = self._voice.say("…", audio=frames, allow_interruptions=False,
+                                           add_to_chat_ctx=False)
+            await self._handle
+        finally:
+            self._handle = None
+            self._speaking.clear()
 
     def is_speaking(self):
         return self._speaking.is_set()

@@ -3,7 +3,7 @@
 // only mints the ephemeral token and receives the final verdict. Isolated from the
 // LiveKit panel — this runs only during the locked coding phase.
 import {
-  GoogleGenAI, Modality, Type, ActivityHandling, StartSensitivity, EndSensitivity,
+  GoogleGenAI, Modality, MediaResolution, Type, ActivityHandling, StartSensitivity, EndSensitivity,
 } from "@google/genai";
 
 const FINISH_TOOL = {
@@ -224,6 +224,10 @@ export async function startGeminiCoding({
     model,
     config: {
       responseModalities: [Modality.AUDIO],
+      // At the default detail Gemini can't read code on a shared screen, and makes it up
+      // instead. High detail fills its memory within the round, so let old frames go.
+      mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+      contextWindowCompression: { slidingWindow: {} },
       systemInstruction: systemInstruction(task),
       tools: [FINISH_TOOL],
       // Liam's voice — a male prebuilt voice so he doesn't default to female.

@@ -10,13 +10,16 @@ const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 // carries a ring driven by real voice amplitude, and the caption is the
 // largest text in the interface, because during an interview it is the thing
 // you are actually reading.
+//
+// `remote`: the candidate is in Google Meet and this is the recruiter's view, so
+// there is no microphone here and "you" is the candidate.
 export default function Stage({
   stageRef, agents, speaking, thinking, activePanel, finished,
   agentCap, candCap, liveTranscript, elapsed, turnCount,
   coverage, claims, contradictions,
   onInterrupt, onFinish, onLeave, onDone, onTalkAgain, onToggleMic, onSkipIntro, micMuted,
   scoring, status, busy,
-  rewound, timeline,
+  rewound, timeline, remote,
 }) {
   const live = agents.filter(
     (a) => !finished.includes(a.id) && (activePanel.length === 0 || activePanel.includes(a.id))
@@ -41,7 +44,7 @@ export default function Stage({
           {claims.length > 0 && ` / ${solid} of ${claims.length} claims solid`}
           {weakest && ` / thinnest: ${weakest.name}`}
         </span>
-        {!rewound && (
+        {!rewound && !remote && (
           <span className="stage-mic" title="Your microphone level">
             <i className="ph-fill ph-microphone" aria-hidden="true" />
             <span className="mic-track"><span className="mic-fill" /></span>
@@ -54,17 +57,21 @@ export default function Stage({
               Skip intro
             </button>
           )}
-          <button
-            className={"btn-flag" + (micMuted ? " muted" : "")}
-            onClick={onToggleMic}
-            aria-pressed={micMuted}
-            title={micMuted ? "Microphone is off — click to unmute" : "Mute your microphone"}
-          >
-            <i className={"ph-fill " + (micMuted ? "ph-microphone-slash" : "ph-microphone")}
-               aria-hidden="true" />
-            {micMuted ? "Mic off" : "Mic on"}
-          </button>
-          <button className="btn-primary" onClick={onDone} title="I'm finished answering — go ahead">
+          {!remote && (
+            <button
+              className={"btn-flag" + (micMuted ? " muted" : "")}
+              onClick={onToggleMic}
+              aria-pressed={micMuted}
+              title={micMuted ? "Microphone is off — click to unmute" : "Mute your microphone"}
+            >
+              <i className={"ph-fill " + (micMuted ? "ph-microphone-slash" : "ph-microphone")}
+                 aria-hidden="true" />
+              {micMuted ? "Mic off" : "Mic on"}
+            </button>
+          )}
+          <button className="btn-primary" onClick={onDone}
+                  title={remote ? "The candidate has finished — let the panel reply now"
+                                : "I'm finished answering — go ahead"}>
             <i className="ph-fill ph-check" aria-hidden="true" />
             Done
           </button>
@@ -80,15 +87,26 @@ export default function Stage({
             <i className="ph ph-flag-checkered" aria-hidden="true" />
             {scoring ? "Scoring" : "Finish and score"}
           </button>
-          <button className="ghost" onClick={onLeave}>Leave</button>
+          <button className="ghost" onClick={onLeave}>
+            {remote ? "End without scoring" : "Leave"}
+          </button>
         </div>
       </div>
 
       {!rewound && (
         <div className="stage-hint">
           <i className="ph-fill ph-microphone" aria-hidden="true" />
-          Just speak — pause and think freely; the panel waits through your pauses.
-          Press <b>Done</b> to send right away, or <b>Talk again</b> if it misheard you.
+          {remote ? (
+            <>
+              The interview is running in Google Meet. Stay muted there: the panel takes
+              every voice in the call as the candidate's.
+            </>
+          ) : (
+            <>
+              Just speak — pause and think freely; the panel waits through your pauses.
+              Press <b>Done</b> to send right away, or <b>Talk again</b> if it misheard you.
+            </>
+          )}
         </div>
       )}
 
@@ -160,7 +178,10 @@ export default function Stage({
           {liveTranscript && !rewound && (
             <div className="said you live">
               <div className="said-who">
-                You <span className="live-tag">live — press Done when finished</span>
+                {remote ? "Candidate" : "You"}{" "}
+                <span className="live-tag">
+                  {remote ? "speaking" : "live — press Done when finished"}
+                </span>
               </div>
               <p className="said-text">{liveTranscript}</p>
             </div>
@@ -168,7 +189,7 @@ export default function Stage({
 
           {candCap && !liveTranscript && (
             <div className="said you">
-              <div className="said-who">You</div>
+              <div className="said-who">{remote ? "Candidate" : "You"}</div>
               <p className="said-text">{candCap}</p>
             </div>
           )}
@@ -184,7 +205,7 @@ export default function Stage({
               <span className="sec-label">Coverage</span>
             </div>
             {coverage.length === 0 ? (
-              <p className="empty">Fills as you answer.</p>
+              <p className="empty">Fills as {remote ? "the candidate answers" : "you answer"}.</p>
             ) : (
               coverage.map((c) => (
                 <div className="cov-row" key={c.key}>

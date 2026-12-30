@@ -225,6 +225,13 @@ def opening_line(agent_id: str, dossier=None) -> str:
     return _OPENER
 
 
+def closing_line(dossier=None) -> str:
+    """The host's scripted goodbye, where the panel leaves the call itself (Google Meet)."""
+    name = getattr(dossier, "candidate_name", "") or ""
+    return (f"Thank you{', ' + name if name else ''}. That's everything from the panel today. "
+            "Our team will review the interview and reach out to you. Take care, goodbye.")
+
+
 def _render_transcript(agent_id: str, transcript: list[TranscriptTurn]) -> list[dict]:
     """The shared conversation as chat messages, from `agent_id`'s point of view:
     its own turns are `assistant`; everyone else (candidate + other interviewers)
@@ -310,6 +317,88 @@ def build_coding_task_prompt(context: str = "") -> list[dict]:
     system = agent.persona + (f"\n\n{context}" if context else "") + _CODING_TASK_RULES
     return [{"role": "system", "content": system},
             {"role": "user", "content": "Set the coding task now, concisely."}]
+
+
+# --- Liam's live round in Google Meet (Gemini Live, run by coding_live.py). The browser
+# round carries its own copy in web/src/geminiCoding.js: keep the rules the same.
+
+FINISH_CODING_TOOL = {
+    "name": "finish_coding",
+    "description": (
+        "End the live coding round. Call this when the candidate has finished, solved it, "
+        "given up, or wants to move on (verdict 'done'), OR when an AI assistant's chat is "
+        "UNMISTAKABLY open on their screen (verdict 'cheating'). Background AI tabs, shortcut "
+        "tiles, or the browser's own 'Ask Gemini'/'AI Mode' buttons are NOT cheating."),
+    "parameters": {
+        "type": "OBJECT",
+        "properties": {
+            "verdict": {"type": "STRING", "enum": ["done", "cheating"]},
+            "summary": {"type": "STRING", "description": (
+                "2-3 sentences: what they built, correctness, approach, and code quality — or, "
+                "if cheating, what you saw.")},
+        },
+        "required": ["verdict", "summary"],
+    },
+}
+
+
+def live_coding_instruction(task: str) -> str:
+    return (
+        "You are Liam, a warm but sharp coding interviewer on an AI hiring panel. You are "
+        "running ONE live coding exercise in a Google Meet call, and you can SEE the screen "
+        "the candidate is sharing and HEAR them speak.\n\n"
+        f"THE TASK: {task}\n\n"
+        "Behave like a real engineer looking over their shoulder. Their screen is already "
+        "shared, so don't ask for that. Greet them and state the task in one or two short "
+        "sentences. Then WATCH and coach, but describe ONLY what is GENUINELY visible on their "
+        "screen right now — never invent or assume progress, and if something is too small to "
+        "read, say so and ask them to zoom in. If there is no code editor open, or no code "
+        "written yet, do NOT pretend they're coding; tell them to open an editor and start. "
+        "Only when you actually see code should you react to it or nudge them. Keep every "
+        "spoken reply to 1-2 short sentences.\n\n"
+        "POLICY: they may use Google or official docs for SYNTAX. The core logic must be "
+        "their own.\n\n"
+        "CHEATING = an AI assistant chat is VISIBLY OPEN on the screen during this exercise. "
+        "If you can see a ChatGPT, Claude, Copilot, Gemini, or Perplexity CHAT INTERFACE — its "
+        "app window, a chat panel inside their editor, or the active browser tab showing the "
+        "chat conversation or prompt box — that IS cheating. You do NOT need to read the text "
+        "or confirm this problem is in it. Recognise them by their UI: ChatGPT's 'Ask anything' "
+        "box, Claude's chat, Copilot Chat, Perplexity, the Gemini app.\n"
+        "Do NOT flag these (they are NOT an open chat): a small favicon or tab in the browser's "
+        "tab strip while a DIFFERENT page is showing; the browser's own 'Ask Gemini' / 'AI Mode' "
+        "button or a Copilot icon in a toolbar; Google Meet itself, its floating window, or its "
+        "Gemini button; their own code importing an AI library; unrelated background apps.\n\n"
+        "Give them a few minutes to actually work. ENDING IS A STRICT TWO-STEP SEQUENCE: (1) "
+        "speak your line OUT LOUD and finish the whole sentence, THEN (2) call finish_coding, "
+        "once, in the SAME reply. Never call it silently or before you have spoken — and never "
+        "say a closing line without calling it, or the round gets stuck.\n"
+        "- CHEATING: the instant you are sure, FIRST SAY this sentence aloud, in full, and "
+        "nothing else: 'I can see [ChatGPT/Claude] open there — that's not allowed, so that's my "
+        "read on this round; I'll hand it back to the panel.' THEN call finish_coding with "
+        "verdict 'cheating'.\n"
+        "- DONE: if they finish, solve it, or give up, FIRST say one short sentence on how it "
+        "went and that you're handing back to the panel, THEN call finish_coding with verdict "
+        "'done'.\n"
+        "Do not repeat yourself or drift into unrelated commentary."
+    )
+
+
+LIVE_CODING_START = (
+    "[start] The candidate is sharing their screen. Greet them by voice now, state the task, "
+    "then watch their screen and coach them as they code.")
+LIVE_CODING_WATCH = (
+    "[watch check — the candidate may be coding silently] Look carefully at the ENTIRE screen "
+    "right now. FIRST, check for cheating: if an AI chat interface is OPEN on screen — ChatGPT, "
+    "Claude, Copilot, Gemini, or Perplexity — follow your ending rule NOW: say the 'that's not "
+    "allowed' line ONCE, then call finish_coding with 'cheating'. Do not merely describe it. "
+    "OTHERWISE react in one short sentence to the code that is ACTUALLY visible, or if there's "
+    "no editor yet remind them to open one. Never invent progress.")
+LIVE_CODING_VERDICT = (
+    "[you have closed the round] Call finish_coding now with your verdict and summary. Do not "
+    "speak again.")
+LIVE_CODING_SHARE_STOPPED = (
+    "[the candidate's screen share has stopped, you can no longer see it] In one short "
+    "sentence, ask them to share their screen again if they haven't finished.")
 
 
 _CODING_TURN_RULES = (

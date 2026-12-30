@@ -36,7 +36,7 @@ _JSON = re.compile(r"\{.*\}", re.DOTALL)
 _VALID_RECS = {REC_PROCEED, REC_PROCEED_FLAGGED, REC_INSUFFICIENT, REC_DECLINE}
 
 # Which reasoning model is actually serving right now — so the UI can show when
-# the primary (MiniMax on Ollama) fails and we fall back to Gemini or Groq. A single
+# the primary fails and we fall back to another one. A single
 # notifier (registered by the worker) is called ONLY on a transition, not per call.
 _reasoning_notifier = None
 _reasoning_serving: dict = {"model": None}
@@ -84,9 +84,7 @@ def _note_serving(model_id: str, primary: str):
 
 
 def reason(messages: list[dict], max_tokens: int = 600) -> str:
-    """Call the reasoning model, walking the configured fallbacks (Gemini, then
-    gpt-oss — reliable clean JSON via the Groq pool, since its chain-of-thought
-    goes to a separate channel).
+    """Call the reasoning model, walking the configured fallbacks.
 
     Every caller parses JSON out of the result, so this is JSON-AWARE: a 200-OK
     response that contains no JSON object — a "thinking" model that spent its

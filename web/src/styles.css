@@ -479,6 +479,20 @@ button.ghost:hover:not(:disabled) { color: var(--text); border-color: var(--line
 }
 .setup-input::placeholder { color: var(--text-faint); }
 .setup-input:focus { border-color: var(--accent-line); }
+.setup-where {
+  margin-top: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-2);
+  align-items: flex-start;
+}
+.where-opts { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.where-opt.on {
+  border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent-text);
+}
+.setup-link { width: 100%; max-width: 420px; }
+.setup-check {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+  font-size: var(--fs-xs); color: var(--text); cursor: pointer;
+}
+.setup-check input { accent-color: var(--accent); }
 .setup-actions { margin-top: var(--sp-4); }
 
 .dossier {

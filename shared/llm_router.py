@@ -11,7 +11,7 @@ error.
 
 Model ids may carry a provider prefix so one chain can span providers:
 
-    ollama:gpt-oss:120b                 -> Ollama Cloud (primary, Pro plan)
+    ollama:gpt-oss:120b                 -> Ollama Cloud (paid plan)
     groq:openai/gpt-oss-120b            -> Groq        (fast, free-tier key pool)
     gemini:gemini-2.5-flash             -> Gemini
     openrouter:nvidia/nemotron-...:free -> OpenRouter
@@ -50,11 +50,24 @@ def _next_key(keys: list[str]) -> str:
         _key_idx += 1
     return key
 
+
+# A key the provider refuses (invalid, or the account is unpaid) fails every time, and
+# finding that out again costs up to a second per call while the candidate waits. So it
+# is rested, and tried again after a while in case the account was fixed.
+REFUSED_REST_SECS = 300.0
+_refused: dict[str, float] = {}      # key -> when it may be tried again
+
+
+def _usable(keys: list[str]) -> list[str]:
+    now = time.monotonic()
+    return [k for k in keys if _refused.get(k, 0.0) <= now]
+
+
 # provider name -> (chat-completions URL, Settings attribute holding the key)
 # Google exposes an OpenAI-compatible endpoint, so Gemini plugs in like the others
 # (same request/response shape, Bearer auth) — used for the reasoning model, which
-# the free OpenRouter tiers can no longer serve reliably. Ollama Cloud's OpenAI-
-# compatible endpoint is the primary for both the fast path and the reasoning model.
+# the free OpenRouter tiers can no longer serve reliably. Ollama Cloud has an OpenAI-
+# compatible endpoint too; LLM_PRIMARY decides whether it or Groq goes first.
 PROVIDERS = {
     "ollama": ("https://ollama.com/v1/chat/completions", "ollama_api_key"),
     "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "openrouter_api_key"),
@@ -66,6 +79,8 @@ DEFAULT_PROVIDER = "openrouter"
 # Statuses worth retrying the *same* model on (transient); anything else means
 # fall through to the next model in the chain.
 _RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+# The key itself is refused: 401 invalid, 402 payment required.
+_REFUSED_STATUS = {401, 402}
 
 
 class LLMError(Exception):
@@ -104,6 +119,7 @@ def chat(
                   if m != primary]
 
     last_err: Exception | None = None
+    tried = rested = False
     for model_id in chain:
         provider, bare_model = _split(model_id)
         url, key_attr = PROVIDERS[provider]
@@ -117,6 +133,11 @@ def chat(
             last_err = LLMError(f"no key for provider {provider!r} ({model_id})")
             logger.warning("skipping %s: no key configured", model_id)
             continue
+        keys = _usable(keys)
+        if not keys:
+            rested = True
+            continue
+        tried = True
 
         effort = _effort_for(provider, bare_model, reasoning_effort)
         for attempt in range(retries + 1):
@@ -126,6 +147,15 @@ def chat(
                     url, api_key, bare_model, messages,
                     temperature, max_tokens, timeout, effort,
                 )
+            except _Refused as e:
+                last_err = e
+                _refused[api_key] = time.monotonic() + REFUSED_REST_SECS
+                keys = _usable(keys)
+                logger.warning("LLM %s: %s refused key …%s (%s); not using it for %.0f min%s",
+                               model_id, provider, api_key[-4:], e, REFUSED_REST_SECS / 60,
+                               "" if keys else "; trying next in chain")
+                if not keys:
+                    break
             except _Transient as e:
                 last_err = e
                 if attempt == retries:   # out of retries: on to the next model, no wait
@@ -146,6 +176,13 @@ def chat(
                 logger.warning("LLM %s failed (%s); trying next in chain", model_id, e)
                 break
 
+    if rested and not tried and not use_fallback_chain:
+        raise LLMError(f"{primary}: the provider recently refused its key")   # caller has its own chain
+    if rested and not tried:     # every key is resting: better to ask again than give up
+        _refused.clear()
+        return chat(messages, model=model, temperature=temperature, max_tokens=max_tokens,
+                    timeout=timeout, retries=retries, reasoning_effort=reasoning_effort,
+                    use_fallback_chain=use_fallback_chain, fallbacks=fallbacks)
     raise LLMError(f"all models failed; last error: {last_err}")
 
 
@@ -265,6 +302,10 @@ def _effort_for(provider: str, model_id: str, reasoning_effort: str | None) -> s
     return None
 
 
+class _Refused(Exception):
+    """The provider rejected the key itself, not the request."""
+
+
 class _Transient(Exception):
     """Internal marker for a retryable failure."""
 
@@ -300,6 +341,8 @@ def _call(
     )
     if resp.status_code in _RETRYABLE_STATUS:
         raise _Transient(f"HTTP {resp.status_code}")
+    if resp.status_code in _REFUSED_STATUS:
+        raise _Refused(f"HTTP {resp.status_code}")
     resp.raise_for_status()
 
     data = resp.json()

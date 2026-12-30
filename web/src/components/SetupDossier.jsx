@@ -4,7 +4,8 @@ import { pct, prettyKey } from "../lib/format";
 export default function SetupDossier({
   jd, setJd, resume, setResume, jdMeta, setJdMeta, resumeMeta, setResumeMeta,
   uploading, uploadPdf, parsing, previewDossier, dossier, joined, nameOf,
-  candidatePhone, setCandidatePhone,
+  candidatePhone, setCandidatePhone, where, setWhere, meetLink, setMeetLink,
+  autoStart, setAutoStart,
 }) {
   return (
     <div className="setup">
@@ -81,6 +82,48 @@ export default function SetupDossier({
         <p className="setup-sub">
           Add your number to get feedback on your interview performance on WhatsApp.
         </p>
+      </div>
+
+      <div className="setup-where">
+        <span className="sec-label" id="where-label">Where the interview happens</span>
+        <div className="where-opts" role="radiogroup" aria-labelledby="where-label">
+          {[["browser", "ph-browser", "This browser"],
+            ["meet", "ph-video-camera", "Google Meet"]].map(([id, icon, label]) => (
+            <button key={id} type="button" role="radio" aria-checked={where === id}
+                    className={"where-opt" + (where === id ? " on" : "")}
+                    onClick={() => setWhere(id)} disabled={joined}>
+              <i className={"ph " + icon} aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </div>
+        {where === "meet" && (
+          <>
+            <input
+              className="setup-input setup-link"
+              type="url"
+              autoComplete="off"
+              placeholder="https://meet.google.com/abc-defg-hij"
+              value={meetLink}
+              onChange={(e) => setMeetLink(e.target.value)}
+              disabled={joined}
+              aria-label="Google Meet link"
+            />
+            <label className="setup-check">
+              <input type="checkbox" checked={autoStart} disabled={joined}
+                     onChange={(e) => setAutoStart(e.target.checked)} />
+              Start the interview as soon as the panel is let in
+            </label>
+            <p className="setup-sub">
+              {autoStart
+                ? "Admit the panel only after the candidate has joined, because Julian starts talking right away. "
+                : "You'll press Start interview here once the candidate has joined. "}
+              Send the candidate the same link. The panel hears the whole call as one voice,
+              so only the candidate should talk once the interview starts. For the coding round, Liam
+              asks them to share their screen in the Meet.
+            </p>
+          </>
+        )}
       </div>
 
       <div className="setup-actions">

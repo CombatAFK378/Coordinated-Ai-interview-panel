@@ -9,6 +9,15 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# The model each provider runs for a job; Settings.llm_primary picks who goes first.
+# Fast = bids, questions, Ask the Panel. Reasoning = dossier, scoring, debate, verdict:
+# on Ollama that's MiniMax M3 with thinking off, benchmarked on the real prompts (Oct
+# 2026) as clean JSON every run in ~2-10s (GLM 5.3 leaks its reasoning into the answer).
+_FAST = {"ollama": "ollama:gpt-oss:120b", "groq": "groq:openai/gpt-oss-120b"}
+_REASONING = {"ollama": "ollama:minimax-m3", "groq": "groq:openai/gpt-oss-120b"}
+_LAST_RESORT = "gemini:gemini-2.5-flash"
+
+
 class Settings(BaseSettings):
     # LiveKit Cloud or a self-hosted LiveKit server. Secrets never reach the browser.
     livekit_url: str = ""
@@ -36,6 +45,16 @@ class Settings(BaseSettings):
     # sends calls to the panel's number to an agent of this name; the worker
     # registers under it at startup. Empty disables the phone line.
     phone_agent_name: str = "panel-phone"
+    # Interviews in Google Meet, through a Recall.ai bot. The region is where the
+    # Recall account lives. Uses the same LiveKit worker as the phone line, so it
+    # needs phone_agent_name too; the LiveKit keys are also saved in Recall's
+    # dashboard (Agents → LiveKit).
+    recall_api_key: str = ""
+    recall_region: str = "ap-northeast-1"
+    # Liam's live coding round in a Meet: the candidate shares their screen in the call.
+    # Needs gemini_api_key and the ngrok tunnel (ngrok_domain), and a bigger bot ($0.60
+    # an hour instead of $0.50). Off, or without those, he asks coding questions aloud.
+    meet_screen_round: bool = True
     # Time zone the caller speaks in ("Vikram's 4:30 interview"), used to match
     # and read out interview times.
     local_timezone: str = "Asia/Kolkata"
@@ -57,8 +76,10 @@ class Settings(BaseSettings):
     # shared/llm_router.py; never hardcode a model at a call site. Model ids may
     # carry a provider prefix ("ollama:" / "groq:" / "gemini:" / "openrouter:");
     # unprefixed ids default to OpenRouter. All providers are OpenAI-compatible.
-    # Ollama Cloud (Pro plan) is the primary for both the fast path and the
-    # reasoning model; Groq and Gemini are the fallbacks.
+    # Which provider leads: the other one is its fallback, then Gemini. Ollama Cloud
+    # (paid plan) has no tokens-per-minute cap; Groq's free tier is faster but has one,
+    # which the key pool below shares out.
+    llm_primary: Literal["ollama", "groq"] = "ollama"
     ollama_api_key: str = ""
     openrouter_api_key: str = ""
     groq_api_key: str = ""
@@ -67,26 +88,17 @@ class Settings(BaseSettings):
     # is shared out — same model/quality, ~N× the free budget. Falls back to the
     # single groq_api_key if unset.
     groq_api_keys: str = ""
-    # Fast path (candidate is waiting): gpt-oss-120b on Ollama Cloud — no free-tier
-    # tokens-per-minute cap, so no key pool needed. Falls back to the same model on
-    # the Groq pool, then Gemini.
-    llm_fast_model: str = "ollama:gpt-oss:120b"
-    # Reasoning model (scoring, debate, conclusion, dossier): MiniMax M3 on Ollama
-    # Cloud, called with thinking off. Benchmarked on the real prompts (Oct 2026):
-    # clean JSON every run in ~2-10s and correct panel composition. GLM 5.3 /
-    # 5.3-flash leak reasoning into the answer even with thinking off and blow
-    # the token budget, so they're not used.
-    llm_reasoning_model: str = "ollama:minimax-m3"
-    # Fallbacks if the primary is down: Gemini 2.5 Flash, then gpt-oss (Groq pool).
-    # Comma-separated.
-    llm_reasoning_fallbacks: str = "gemini:gemini-2.5-flash,groq:openai/gpt-oss-120b"
-    # Fast-path fallbacks, tried in order after llm_fast_model. Comma-separated.
-    llm_fallback_chain: str = "groq:openai/gpt-oss-120b,gemini:gemini-2.5-flash"
+    # Set any of these only to override what llm_primary picks (see _pick_models).
+    # Fallbacks are comma-separated, tried in order.
+    llm_fast_model: str = ""             # the candidate is waiting: bids, questions
+    llm_fallback_chain: str = ""
+    llm_reasoning_model: str = ""        # dossier, scoring, debate, conclusion
+    llm_reasoning_fallbacks: str = ""
     # Ask the Panel answers (voice and WhatsApp) and the "which interview?" lookup:
     # one call per question, so the Groq key pool keeps up — about 1s faster than
-    # Ollama (0.7s vs 1.8s on a 2k-token record). Then Ollama, then Gemini.
-    llm_ask_model: str = "groq:openai/gpt-oss-120b"
-    llm_ask_fallbacks: str = "ollama:gpt-oss:120b,gemini:gemini-2.5-flash"
+    # Ollama (0.7s vs 1.8s on a 2k-token record). Groq leads here either way.
+    llm_ask_model: str = _FAST["groq"]
+    llm_ask_fallbacks: str = f"{_FAST['ollama']},{_LAST_RESORT}"
     # Coding round (§8) vision models — gpt-oss is text-only, so these must be
     # image-capable. Two tiers: a FAST one for live screen reads mid-interview, and
     # a bigger one for the scoring pass at conclude (latency-insensitive). Both
@@ -144,6 +156,18 @@ class Settings(BaseSettings):
         return [m.strip() for m in self.llm_fallback_chain.split(",") if m.strip()]
 
     @model_validator(mode="after")
+    def _pick_models(self):
+        """Fill in the models and fallbacks llm_primary implies, unless set by hand."""
+        first = self.llm_primary
+        second = "groq" if first == "ollama" else "ollama"
+        self.llm_fast_model = self.llm_fast_model or _FAST[first]
+        self.llm_fallback_chain = self.llm_fallback_chain or f"{_FAST[second]},{_LAST_RESORT}"
+        self.llm_reasoning_model = self.llm_reasoning_model or _REASONING[first]
+        self.llm_reasoning_fallbacks = (self.llm_reasoning_fallbacks
+                                        or f"{_REASONING[second]},{_LAST_RESORT}")
+        return self
+
+    @model_validator(mode="after")
     def validate_voice(self):
         if self.livekit_url and not self.livekit_url.startswith(("ws://", "wss://")):
             raise ValueError("LIVEKIT_URL must start with ws:// or wss://")
@@ -166,6 +190,10 @@ class Settings(BaseSettings):
     def vision_fallbacks(self) -> list[str]:
         """Extra vision models tried (in order) if the primary vision model fails."""
         return [m.strip() for m in self.llm_vision_fallbacks.split(",") if m.strip()]
+
+    @property
+    def can_watch_meet_screen(self) -> bool:
+        return bool(self.meet_screen_round and self.gemini_api_key and self.ngrok_domain)
 
     @property
     def whatsapp_enabled(self) -> bool:

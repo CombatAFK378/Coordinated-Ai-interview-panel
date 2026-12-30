@@ -14,6 +14,19 @@ import Stage from "./components/Stage";
 import Timeline from "./components/Timeline";
 import { startLevelMeters, createPanner } from "./lib/audioLevel";
 
+// Where a Google Meet interview has got to, in the recruiter's words.
+const MEET_STATUS = {
+  joining: "The panel is on its way to the meeting",
+  waiting_room: "The panel is waiting to be let in. Open the Meet and click Admit.",
+  waiting_room_auto:
+    "The panel is waiting to be let in. Click Admit in the Meet once the candidate has joined: the interview starts right away.",
+  connecting: "The panel is in the meeting, connecting its voice",
+  ready: "The panel is in the meeting. Press Start interview once the candidate is there.",
+  live: "The interview is running in Google Meet.",
+  ended: "The panel has left the meeting. Finish and score to get the report.",
+};
+const MEET_ACTIVE = ["joining", "waiting_room", "connecting", "ready"]; // sent, not yet started
+
 export default function App() {
   const [agents, setAgents] = useState([]); // [{id,name,title}]
   const [joined, setJoined] = useState(false);
@@ -59,6 +72,13 @@ export default function App() {
   const [uploading, setUploading] = useState(null); // "jd" | "resume" | null
   const [dossier, setDossier] = useState(null); // parsed preview
   const [candidatePhone, setCandidatePhone] = useState(""); // WhatsApp feedback after scoring
+  const [where, setWhere] = useState("browser"); // "browser" | "meet"
+  const [meetLink, setMeetLink] = useState("");
+  const [autoStart, setAutoStart] = useState(true); // begin once the panel is let in
+  const autoStartRef = useRef(true); // for the events socket, which is wired up once
+  const [meet, setMeet] = useState(null); // Google Meet interview status, null when not in use
+  const meetRef = useRef(null); // the same, for the events socket, which is wired up once
+  const scoringRef = useRef(false); // the panel leaving during scoring isn't news
   const [parsing, setParsing] = useState(false);
   const [activePanel, setActivePanel] = useState([]); // dossier-selected interviewer ids
   // Phase 8 - recruiter dashboard.
@@ -149,6 +169,22 @@ export default function App() {
   useEffect(() => { claimsRef.current = claims; }, [claims]);
   useEffect(() => { contraRef.current = contradictions; }, [contradictions]);
   useEffect(() => { elapsedRef.current = elapsed; }, [elapsed]);
+  useEffect(() => { meetRef.current = meet; }, [meet]);
+
+  // A Meet interview carries on without this page, so a reload picks it up again.
+  useEffect(() => {
+    fetch("/session/meet").then((r) => r.json()).then(async (d) => {
+      if (!d.status || d.scored || d.status === "error") return;
+      await openEvents();
+      setWhere("meet");
+      setAutoStart(d.auto_start);
+      autoStartRef.current = d.auto_start;
+      setActivePanel(d.panel || []);
+      onMeet(d.status, d.detail);
+      if (d.status === "ended") setJoined(true); // over, but still to be scored
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // The live transcript preview is driven by the server's "partial" events (Deepgram
   // transcribes each phrase as the candidate pauses). Browser speech recognition
@@ -237,6 +273,18 @@ export default function App() {
     panner.current.setSeat((i / (seated.length - 1)) * 2 - 1);
   }, [speaking, agents, activePanel, finished]);
 
+  function onMeet(state, detail) {
+    setMeet(state === "error" ? null : state);
+    log(`meet: ${state}${detail ? ` — ${detail}` : ""}`);
+    if (scoringRef.current) return;
+    setBusy(state === "joining" || state === "connecting");
+    const auto = autoStartRef.current;
+    if (auto && state === "ready") return; // it goes live by itself a moment later
+    setStatus(state === "error" ? detail
+      : (auto && MEET_STATUS[`${state}_auto`]) || MEET_STATUS[state] || state);
+    if (state === "live") setJoined(true);
+  }
+
   function openEvents() {
     const url = location.origin.replace(/^http/, "ws") + "/session/events";
     const sock = new WebSocket(url);
@@ -294,6 +342,8 @@ export default function App() {
             contradictions: ev.contradictions || 0,
           }];
         });
+      } else if (ev.type === "meet") {
+        onMeet(ev.status, ev.detail);
       } else if (ev.type === "feedback") {
         // Candidate feedback on WhatsApp, sent in the background after scoring.
         const msg = {
@@ -316,13 +366,22 @@ export default function App() {
       } else if (ev.type === "screen_read") {
         setScreenRead(ev.text);
         log("screen read: " + ev.text);
+      } else if (ev.type === "coding_meet") {
+        // Liam's round in a Meet: it runs on the server, so this is only news.
+        const msg = {
+          waiting: "Coding round: Liam is waiting for the candidate to share their screen.",
+          live: "Coding round: Liam is watching the candidate's screen.",
+          aloud: "Coding round: no shared screen, so Liam is asking out loud.",
+        }[ev.status];
+        if (msg) { setStatus(msg); log(msg); }
       } else if (ev.type === "coding_done") {
+        if (meetRef.current) setStatus("Coding round finished. The panel continues.");
         setFinished((f) => (f.includes("coding") ? f : [...f, "coding"]));
         setCodingTask(null);
         setGeminiTask(null);
         setGeminiActive(false);
         setScreenRead(null);
-        setCodingResult({ verdict: ev.verdict, summary: codingSummary.current });
+        setCodingResult({ verdict: ev.verdict, summary: codingSummary.current || ev.summary });
         stopSharing();
         stopGemini();
         if (mic.current) { try { mic.current.unmute().catch(() => {}); } catch { /* noop */ } }
@@ -504,6 +563,69 @@ export default function App() {
     }
   }
 
+  function resetRoom(panel) {
+    setActivePanel(panel || []);
+    setFinished([]);
+    setCodingTask(null);
+    setGeminiTask(null);
+    setGeminiActive(false);
+    setCodingResult(null);
+    codingSummary.current = null;
+    setElapsed(0);
+    setTurnCount(0);
+    turnRef.current = 0;
+    setTimeline([]);
+    setScrubIndex(null);
+    setAgentCap(null);
+    setCandCap(null);
+  }
+
+  // Google Meet: the panel goes to the candidate, and this page is the recruiter's.
+  async function sendToMeet() {
+    if (joining.current || joined || MEET_ACTIVE.includes(meet)) return;
+    joining.current = true;
+    setBusy(true);
+    setMeet("joining");
+    autoStartRef.current = autoStart;
+    setStatus("Building the panel from the dossier");
+    try {
+      await disconnectLiveKit(); // drop a previous events socket
+      await openEvents();
+      const resp = await fetch("/session/meet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jd, resume, candidate_phone: candidatePhone, meeting_url: meetLink,
+                               auto_start: autoStart }),
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || `Error ${resp.status}`);
+      const d = await resp.json();
+      resetRoom(d.panel);
+      onMeet(d.status, d.detail);
+    } catch (e) {
+      log("ERROR: " + (e.message || e));
+      setMeet(null);
+      setBusy(false);
+      setStatus(e.message || "Failed to start, see the log.");
+      await disconnectLiveKit().catch(() => {});
+    } finally {
+      joining.current = false;
+    }
+  }
+
+  async function beginMeet() {
+    setBusy(true);
+    try {
+      const resp = await fetch("/session/meet/begin", { method: "POST" });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || `Error ${resp.status}`);
+      setElapsed(0);
+    } catch (e) {
+      log("ERROR: " + (e.message || e));
+      setStatus("Could not start: " + (e.message || e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function join() {
     if (joining.current || joined) return; // re-entrancy guard, see joining ref
     joining.current = true;
@@ -519,20 +641,7 @@ export default function App() {
       });
       if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
       const s = await resp.json();
-      setActivePanel(s.panel || []);
-      setFinished([]);
-      setCodingTask(null);
-      setGeminiTask(null);
-      setGeminiActive(false);
-      setCodingResult(null);
-      codingSummary.current = null;
-      setElapsed(0);
-      setTurnCount(0);
-      turnRef.current = 0;
-      setTimeline([]);
-      setScrubIndex(null);
-      setAgentCap(null);
-      setCandCap(null);
+      resetRoom(s.panel);
       log(`room=${s.room} identity=${s.identity} panel=${(s.panel || []).join(",")}`);
       log(`join: session ready ${since()} after clicking Join (dossier + room)`);
       setStatus("Joining the channel");
@@ -573,6 +682,7 @@ export default function App() {
       if (!resp.ok) throw new Error(`${resp.status} ${await resp.text()}`);
       const s = await resp.json();
       await connectLiveKit(s);
+      setMeet(null);
       setJoined(true);
       setTalking(true);
       setSpeaking(null);
@@ -813,6 +923,8 @@ export default function App() {
       log("leave error: " + (e.message || e));
     }
     setJoined(false);
+    setMeet(null);
+    setBusy(false);
     setTalking(false);
     setSpeaking(null);
     setThinking(false);
@@ -837,6 +949,7 @@ export default function App() {
 
   async function finish() {
     setScoring(true);
+    scoringRef.current = true;
     setBusy(true);
     setStatus("Locking the record, scoring, debating, concluding");
     log("scoring the interview");
@@ -852,6 +965,7 @@ export default function App() {
       setStatus("Scoring failed, see the log.");
     }
     setScoring(false);
+    scoringRef.current = false;
     setBusy(false);
   }
 
@@ -1023,6 +1137,7 @@ export default function App() {
   // the small tiles and the evidence cards are all replaced by the stage.
   const inInterview = showRoom && joined && !talking && !report;
   const showTiles = (showRoom || talking) && !inInterview;
+  const meetPending = MEET_ACTIVE.includes(meet); // the panel was sent, not started yet
 
   return (
     <div className="wrap">
@@ -1077,7 +1192,7 @@ export default function App() {
         <button
           className={view === "dashboard" ? "nav-on" : ""}
           onClick={() => switchView("dashboard")}
-          disabled={joined && !talking}
+          disabled={(joined && !talking) || meetPending}
         >
           <i className="ph ph-folders" aria-hidden="true" />
           Past interviews
@@ -1096,16 +1211,31 @@ export default function App() {
           uploading={uploading} uploadPdf={uploadPdf}
           parsing={parsing} previewDossier={previewDossier}
           candidatePhone={candidatePhone} setCandidatePhone={setCandidatePhone}
-          dossier={dossier} joined={joined} nameOf={nameOf}
+          where={where} setWhere={setWhere} meetLink={meetLink} setMeetLink={setMeetLink}
+          autoStart={autoStart} setAutoStart={setAutoStart}
+          dossier={dossier} joined={joined || meetPending} nameOf={nameOf}
         />
       )}
 
       {showRoom && !inInterview && (
         <div className="controls">
-          <button className="btn-primary" onClick={join} disabled={joined || busy}>
-            <i className="ph-fill ph-play" aria-hidden="true" />
-            Join interview
-          </button>
+          {where === "browser" || joined ? (
+            <button className="btn-primary" onClick={join} disabled={joined || busy}>
+              <i className="ph-fill ph-play" aria-hidden="true" />
+              Join interview
+            </button>
+          ) : meetPending && !autoStart ? (
+            <button className="btn-primary" onClick={beginMeet} disabled={meet !== "ready" || busy}>
+              <i className="ph-fill ph-play" aria-hidden="true" />
+              Start interview
+            </button>
+          ) : (
+            <button className="btn-primary" onClick={sendToMeet}
+                    disabled={busy || meetPending || !meetLink.trim()}>
+              <i className="ph-fill ph-video-camera" aria-hidden="true" />
+              Send panel to Meet
+            </button>
+          )}
           <button className="btn-flag" onClick={interrupt} disabled={!joined}>
             <i className="ph ph-hand-palm" aria-hidden="true" />
             Interrupt
@@ -1114,7 +1244,9 @@ export default function App() {
             <i className="ph ph-flag-checkered" aria-hidden="true" />
             {scoring ? "Scoring" : "Finish and score"}
           </button>
-          <button onClick={leave} disabled={!joined}>Leave</button>
+          <button onClick={leave} disabled={!joined && !meetPending}>
+            {meetPending ? "Cancel" : "Leave"}
+          </button>
           <span className="status">
             {busy && <i className="ph ph-circle-notch spin" aria-hidden="true" />}
             {status}
@@ -1158,6 +1290,7 @@ export default function App() {
           scoring={scoring}
           status={status}
           busy={busy}
+          remote={!!meet}
         />
       )}
 
@@ -1281,7 +1414,7 @@ export default function App() {
       )}
 
       {/* Mandatory candidate camera — self-view, always visible during the interview. */}
-      <div className="selfview" hidden={!(joined && !talking)}>
+      <div className="selfview" hidden={!(joined && !talking && !meet)}>
         <div className="selfview-frame" ref={selfRef} />
         <span className="selfview-tag">
           <i className="ph-fill ph-video-camera" aria-hidden="true" /> You · camera on

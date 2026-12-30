@@ -1,4 +1,4 @@
-"""Inbound phone line: Ask the Panel by calling the panel's number.
+"""Inbound calls: Ask the Panel by phone, and interviews in Google Meet.
 
 A LiveKit dispatch rule (phone_setup.py) puts every call to the panel's number
 in a fresh `call-…` room and dispatches agent `settings.phone_agent_name`. This
@@ -8,8 +8,12 @@ extra worker process — and LiveKit hands us each call as it rings.
 The job itself never joins the room. It hands the room to the app, which joins
 with the normal panel voice session (the same one browser Ask the Panel uses),
 and waits until that call ends; then it deletes the room, hanging up the phone.
+
+A Recall bot in a Google Meet (meet.py) dispatches the same agent, and says so in
+the job's metadata.
 """
 import asyncio
+import json
 import logging
 import math
 import threading
@@ -19,12 +23,22 @@ from livekit.agents import AgentServer, JobContext, JobExecutorType
 logger = logging.getLogger(__name__)
 
 
+def _recall_bot(metadata: str | None) -> str | None:
+    """The Recall bot behind this job, or None for a phone call."""
+    try:
+        return (json.loads(metadata or "{}").get("recall") or {}).get("bot_id")
+    except (ValueError, AttributeError):
+        return None
+
+
 class PhoneLine:
-    def __init__(self, settings, on_call):
+    def __init__(self, settings, on_call, on_meeting=None):
         """`on_call(room)` takes the call and returns a threading.Event that is set
-        when the call ends, or None to refuse it (the caller is hung up)."""
+        when the call ends, or None to refuse it (the caller is hung up).
+        `on_meeting(room, bot_id, token)` does the same for a Google Meet bot."""
         self.settings = settings
         self.on_call = on_call
+        self.on_meeting = on_meeting
         self._loop = None
         self._server = None
         self._thread = threading.Thread(target=self._run, daemon=True, name="phone-line")
@@ -56,8 +70,14 @@ class PhoneLine:
 
     async def _take_call(self, ctx: JobContext):
         room = ctx.job.room.name
-        logger.info("phone: incoming call in %s", room)
-        done = await asyncio.to_thread(self.on_call, room)
+        bot_id = _recall_bot(ctx.job.metadata)
+        if bot_id and self.on_meeting:
+            logger.info("meet: bot %s connected in %s", bot_id, room)
+            # The SDK has no public way to read the token it was dispatched with.
+            done = await asyncio.to_thread(self.on_meeting, room, bot_id, ctx._info.token)
+        else:
+            logger.info("phone: incoming call in %s", room)
+            done = await asyncio.to_thread(self.on_call, room)
         if done is None:
             logger.warning("phone: call in %s refused", room)
         else:

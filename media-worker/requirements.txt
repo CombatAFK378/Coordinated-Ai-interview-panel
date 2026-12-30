@@ -6,6 +6,7 @@ pydantic-settings
 python-multipart
 requests
 pypdf
+pillow
 
 # Latest stable releases verified against PyPI on 2026-09-19.
 # Agents pins its compatible RTC SDK (1.1.18); do not force RTC 1.1.19 over it.

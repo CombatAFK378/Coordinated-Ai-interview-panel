@@ -1,6 +1,8 @@
 """Single-session HTTP API, LiveKit voice transport and panel events."""
 import asyncio
+import hmac
 import io
+import json
 import logging
 import logging.handlers
 import os
@@ -22,7 +24,9 @@ from shared.panel_routing import PanelRouter
 from shared.models import AskAnswer, Dossier, InterviewReport, Override, SessionStartResponse, WhatIfQuery
 from shared import ask_panel, dossier as dossier_mod, feedback, gemini, prompts, scoring, store
 
+from coding_live import ScreenRound
 from livekit_session import LiveKitSession
+from meet import MeetCall, MeetError, meeting_identity, normalize_link, remove_leftover_bot
 from pipeline import InterviewPipeline
 from ask_pipeline import AskPipeline
 from phone_line import PhoneLine
@@ -100,8 +104,9 @@ async def lifespan(app):
     global _phone_line, _whatsapp
     _broker.bind_loop(asyncio.get_running_loop())
     s = get_settings()
+    threading.Thread(target=remove_leftover_bot, args=(s,), daemon=True, name="meet-leftover").start()
     if s.phone_agent_name and s.livekit_url and s.livekit_api_key and s.livekit_api_secret:
-        _phone_line = PhoneLine(s, _on_phone_call)
+        _phone_line = PhoneLine(s, _on_phone_call, _on_meeting)
         _phone_line.start()
     if s.whatsapp_enabled:
         _whatsapp = WhatsAppChats(s)
@@ -115,17 +120,19 @@ async def lifespan(app):
 
 
 class TunnelGuard:
-    """Only the WhatsApp webhook is public. Anything else that arrives through the
-    ngrok tunnel — the dashboard, candidate records, the events socket — gets a
-    404, so exposing the webhook never exposes the app."""
+    """Only the WhatsApp webhook and the Meet screen feed are public. Anything else that
+    arrives through the ngrok tunnel — the dashboard, candidate records, the events
+    socket — gets a 404, so exposing those two never exposes the app."""
     PUBLIC = {"/whatsapp/webhook"}
+    PUBLIC_SOCKET = "/meet/screen/"      # + a secret made for each interview
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if (scope["type"] in ("http", "websocket") and scope["path"] not in self.PUBLIC
-                and self._via_tunnel(scope)):
+        public = scope.get("path") in self.PUBLIC or (
+            scope["type"] == "websocket" and scope["path"].startswith(self.PUBLIC_SOCKET))
+        if scope["type"] in ("http", "websocket") and not public and self._via_tunnel(scope):
             if scope["type"] == "http":
                 await Response("Not found", status_code=404)(scope, receive, send)
             else:
@@ -156,6 +163,7 @@ _started_at: float | None = None         # when the active interview began
 _candidate_phone: str = ""               # where the active interview's feedback goes
 _phone_line: PhoneLine | None = None     # Ask the Panel by phone
 _phone_done: threading.Event | None = None   # set when the active phone call ends
+_meet: MeetCall | None = None            # the active interview's Google Meet bot
 _whatsapp: WhatsAppChats | None = None   # Ask the Panel on WhatsApp
 
 
@@ -163,6 +171,11 @@ class StartRequest(BaseModel):
     jd: str = ""                  # job description (§9); empty → generic all-panel
     resume: str = ""             # candidate résumé (§9)
     candidate_phone: str = ""    # WhatsApp number for post-interview feedback (optional)
+
+
+class MeetRequest(StartRequest):
+    meeting_url: str = ""        # Google Meet link the panel should join
+    auto_start: bool = True      # begin as soon as the panel is let in
 
 
 class DossierRequest(BaseModel):
@@ -255,16 +268,31 @@ async def session_events(ws: WebSocket):
     await ws.accept()
     _broker.bind_loop(asyncio.get_running_loop())
     q = _broker.subscribe()
-    try:
+
+    async def gone():
+        """Returns when the browser leaves or the server is stopping, so an open page
+        never holds up a shutdown."""
+        while (await ws.receive())["type"] != "websocket.disconnect":
+            pass
+
+    async def send():
         await ws.send_json({"type": "panel", "agents": _panel_roster()})
         while True:
-            event = await q.get()
-            await ws.send_json(event)
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        pass   # the browser left, or the server is stopping (graceful shutdown is capped)
-    except Exception:
-        logger.exception("events websocket error")
+            await ws.send_json(await q.get())
+
+    tasks = [asyncio.create_task(gone()), asyncio.create_task(send())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            error = task.exception()
+            if error and not isinstance(error, (WebSocketDisconnect, RuntimeError)):
+                logger.error("events websocket error", exc_info=error)
+    except asyncio.CancelledError:
+        pass
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         _broker.unsubscribe(q)
 
 
@@ -345,11 +373,10 @@ def _join_response(settings, room, identity, panel):
     )
 
 
-@app.post("/session/start", response_model=SessionStartResponse)
-@serialized
-def session_start(req: StartRequest | None = None):
-    global _session, _pipeline, _report, _panel_record, _dossier, _started_at, _candidate_phone
-    req = req or StartRequest()
+def _new_interview(req: StartRequest):
+    """Everything an interview needs before its voice connects. Replaces the active
+    session; returns (settings, interview_id)."""
+    global _report, _panel_record, _dossier, _started_at, _candidate_phone
     phone = ""
     if req.candidate_phone.strip():
         phone = feedback.normalize_phone(req.candidate_phone, get_settings().default_country_code)
@@ -370,6 +397,14 @@ def session_start(req: StartRequest | None = None):
     _candidate_phone = phone
     interview_id = uuid.uuid4().hex[:12]
     _begin_session_logs(interview_id)
+    return settings, interview_id
+
+
+@app.post("/session/start", response_model=SessionStartResponse)
+@serialized
+def session_start(req: StartRequest | None = None):
+    global _session, _pipeline
+    settings, interview_id = _new_interview(req or StartRequest())
     room = f"iv-{interview_id}"
     session = LiveKitSession(settings, room, "candidate", on_event=_broker.publish)
     pipeline = InterviewPipeline(session, settings, interview_id, dossier=_dossier)
@@ -377,6 +412,139 @@ def session_start(req: StartRequest | None = None):
     _start_voice(session, pipeline, pipeline.on_candidate_joined)
     _session, _pipeline = session, pipeline
     return _join_response(settings, room, "candidate", list(pipeline.panel))
+
+
+# ---- Interview in Google Meet --------------------------------------------
+
+@app.post("/session/meet")
+@serialized
+def meet_start(req: MeetRequest):
+    """Send the panel to a Google Meet. Once let in it begins the interview, or with
+    auto_start off waits for the recruiter to press Start (/session/meet/begin).
+    Progress goes out as `meet` events."""
+    global _meet
+    link = normalize_link(req.meeting_url)
+    if link is None:
+        raise HTTPException(400, "That isn't a Google Meet link. It should look like "
+                                 "https://meet.google.com/abc-defg-hij.")
+    settings = get_settings()
+    if not settings.recall_api_key:
+        raise HTTPException(503, "Google Meet isn't set up: RECALL_API_KEY is missing from .env.")
+    if _phone_line is None:
+        raise HTTPException(503, "Google Meet needs the LiveKit worker: set PHONE_AGENT_NAME in .env.")
+    settings, interview_id = _new_interview(req)
+    panel = (list(_dossier.panel) if _dossier and _dossier.panel else list(prompts.PANEL_IDS))
+    meet = MeetCall(settings, link, interview_id, panel, _publish_meet, auto_start=req.auto_start,
+                    watch_screen="coding" in panel and settings.can_watch_meet_screen)
+    try:
+        meet.start()
+    except MeetError as e:
+        raise HTTPException(502, str(e))
+    _meet = meet
+    return _meet_state()
+
+
+@app.get("/session/meet")
+def meet_state():
+    """The Google Meet interview in progress, so a reloaded dashboard can pick it up."""
+    return _meet_state()
+
+
+@app.post("/session/meet/begin")
+@serialized
+def meet_begin():
+    """The recruiter pressed Start (auto_start off)."""
+    if _meet is None or _pipeline is None or _meet.status != "ready":
+        raise HTTPException(409, "the panel isn't in the meeting yet")
+    _begin_meet()
+    return _meet_state()
+
+
+def _begin_meet():
+    """Julian opens the interview. Until now the panel has ignored everything said in
+    the call."""
+    global _started_at
+    _session.clear_user_turn()
+    _session.on_event = _broker.publish
+    _started_at = time.time()
+    _pipeline.start()
+    _pipeline.on_candidate_joined()
+    _meet.set_status("live")
+
+
+@app.websocket("/meet/screen/{secret}")
+async def meet_screen(ws: WebSocket, secret: str):
+    """The candidate's shared screen, from Recall, during Liam's coding round. Public
+    through the tunnel, so it answers only to the active interview's own secret."""
+    meet = _meet
+    if meet is None or not hmac.compare_digest(secret, meet.screen_secret):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    feed = meet.screen
+    feed.connected.set()
+    logger.info("coding: Recall's video is connected")
+    try:
+        while True:
+            try:
+                feed.handle(json.loads(await ws.receive_text()))
+            except ValueError:
+                logger.warning("coding: skipped a message that wasn't JSON")
+    except (WebSocketDisconnect, asyncio.CancelledError):
+        pass
+    finally:
+        feed.disconnected()
+
+
+def _meet_state() -> dict:
+    meet = _meet
+    if meet is None:
+        return {"status": None, "detail": "", "panel": []}
+    return {"status": meet.status, "detail": meet.detail, "panel": list(meet.agents[1:]),
+            "auto_start": meet.auto_start,
+            "scored": bool(_pipeline is not None and _pipeline.concluded)}
+
+
+def _publish_meet(status: str, detail: str):
+    _broker.publish({"type": "meet", "status": status, "detail": detail})
+
+
+def _on_meeting(room: str, bot_id: str, token: str) -> threading.Event | None:
+    """The bot was let in and LiveKit has the meeting's sound (PhoneLine). Connects
+    the panel's voice and begins, or waits for the recruiter to. Returns an Event set
+    when the bot leaves, or None to refuse it."""
+    global _session, _pipeline
+    with _lifecycle_lock:
+        meet = _meet
+        if meet is None or meet.bot_id != bot_id or meet.over or _pipeline is not None:
+            logger.warning("meet: bot %s isn't the active interview; refusing it", bot_id)
+            return None
+        session = None
+        try:
+            settings = _voice_settings()
+            session = LiveKitSession(settings, room, meeting_identity(settings, room), token=token)
+            session.start()
+        except Exception as e:
+            logger.exception("meet: could not connect the panel's voice")
+            if session is not None:
+                session.stop()
+            meet.fail(str(e) if isinstance(e, MeetError) else
+                      "The panel's voice could not connect to the meeting. See the server log.")
+            return None
+        watch = meet.watch_screen
+        pipeline = InterviewPipeline(session, settings, meet.interview_id, dossier=_dossier,
+                                     voice_only=not watch,
+                                     screen_round=ScreenRound(settings, session, meet) if watch else None)
+
+        def on_event(event):
+            _broker.publish(event)
+            meet.on_event(event)
+        pipeline.on_event = on_event
+        _session, _pipeline = session, pipeline
+        meet.set_status("ready")
+        if meet.auto_start:
+            _begin_meet()
+        return meet.done
 
 
 class FrameRequest(BaseModel):
@@ -497,6 +665,8 @@ def session_conclude():
         raise HTTPException(400, "no candidate answers to score yet")
     global _panel_record
     logger.info("concluding interview %s", _pipeline.interview_id)
+    if _meet is not None:
+        _meet.close(_session, prompts.closing_line(_dossier))
     _report = scoring.build_report(_pipeline.interview_id, panel, transcript, claims,
                                    coverage, contexts)
     _report.trajectory = _pipeline.trajectory()   # per-turn confidence chart (§11)
@@ -706,6 +876,9 @@ def _on_phone_call(room: str) -> threading.Event | None:
         if _phone_done is not None:
             logger.warning("phone: already on a call; refusing call in %s", room)
             return None
+        if _meet is not None and not _meet.over and _pipeline is None:
+            logger.warning("phone: the panel is joining a meeting; refusing call in %s", room)
+            return None
         try:
             settings = _voice_settings()
         except HTTPException as e:
@@ -737,7 +910,10 @@ def _end_phone_call(session):
 
 
 def _teardown():
-    global _session, _pipeline, _ask_pipeline, _phone_done
+    global _session, _pipeline, _ask_pipeline, _phone_done, _meet
+    if _meet is not None:      # first, so quitting the app can't strand the bot in the call
+        _meet.leave()
+        _meet = None
     if _session is not None:
         try:
             _session.interrupt()
